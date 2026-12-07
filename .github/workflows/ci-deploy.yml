@@ -1,0 +1,176 @@
+name: CI and Deploy to GitHub Pages
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Run typecheck
+        run: npm run typecheck
+
+      - name: Check project invariants
+        run: npm run check:invariants
+
+      - name: Run unit tests with coverage
+        run: npm run test:coverage
+
+      - name: Build production bundle
+        env:
+          VITE_BASE_PATH: /golf-asmr/
+        run: npm run build
+
+      - name: Verify built dist artifact
+        env:
+          VITE_BASE_PATH: /golf-asmr/
+        run: npm run verify:dist
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests against production dist
+        env:
+          CI: 'true'
+        run: npm run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload verified dist artifact
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'workflow_dispatch' &&
+            (github.ref == 'refs/heads/main' ||
+             startsWith(github.ref, 'refs/tags/rollback-') ||
+             startsWith(github.ref, 'refs/tags/v')))
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-dist
+          path: dist
+          include-hidden-files: true
+          retention-days: 1
+
+  deploy:
+    needs: ci
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/main' ||
+         startsWith(github.ref, 'refs/tags/rollback-') ||
+         startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download verified dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pages-dist
+          path: dist
+
+      - name: Re-verify .nojekyll and index.html in downloaded dist
+        run: test -f dist/.nojekyll && test -f dist/index.html
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  smoke:
+    needs: deploy
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/main' ||
+         startsWith(github.ref, 'refs/tags/rollback-') ||
+         startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: pages-smoke
+      cancel-in-progress: false
+    steps:
+      - name: Verify live GitHub Pages deployment
+        env:
+          PAGE_URL: ${{ needs.deploy.outputs.page_url }}
+        run: |
+          if [ -z "$PAGE_URL" ]; then
+            echo "ERROR: PAGE_URL output from deploy job is empty."
+            exit 1
+          fi
+
+          for attempt in 1 2 3 4 5; do
+            echo "Smoke check attempt ${attempt}/5: ${PAGE_URL}"
+            if body="$(curl -fsSL --connect-timeout 10 --max-time 20 "$PAGE_URL")"; then
+              if printf '%s' "$body" | grep -q 'http-equiv="Content-Security-Policy"' && \
+                 printf '%s' "$body" | grep -Eq "connect-src ('|&#39;|&apos;)none('|&#39;|&apos;)" && \
+                 printf '%s' "$body" | grep -q '/golf-asmr/assets/'; then
+                echo "Smoke check passed on attempt ${attempt}/5."
+                exit 0
+              fi
+              echo "Response did not match expected CSP or /golf-asmr/assets/ markers."
+            else
+              echo "curl failed on attempt ${attempt}/5."
+            fi
+
+            if [ "$attempt" -lt 5 ]; then
+              sleep 10
+            fi
+          done
+
+          echo "ERROR: Smoke check failed after 5 attempts."
+          exit 1
