@@ -32,7 +32,15 @@ export interface AssembleTrackCoreOutput {
 
 function isChannelDetached(channel: Float32Array): boolean {
   const buffer = channel.buffer as ArrayBuffer & { detached?: boolean };
-  return buffer.detached === true;
+  if (typeof buffer.detached === 'boolean') {
+    return buffer.detached;
+  }
+  try {
+    buffer.slice(0, 0);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function resolveGapSilenceSeconds(value: number | undefined): number {
